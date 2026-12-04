@@ -1,46 +1,217 @@
+
 const express = require('express');
 const path = require('path');
-const { URL } = require('url');
+const dns = require('dns').promises;
+const net = require('net');
+
 const app = express();
-app.use(express.json({limit:'1mb'}));
-app.use(express.static(path.join(__dirname,'public')));
-const allowed = (raw) => {
-  const u = new URL(raw);
-  if (!['http:','https:'].includes(u.protocol)) throw new Error('รองรับเฉพาะ HTTP/HTTPS');
-  if (['localhost','127.0.0.1','0.0.0.0'].includes(u.hostname) || u.hostname.endsWith('.local')) throw new Error('ไม่อนุญาตให้เรียก URL ภายในเครื่อง');
+
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+function isPrivate(ip) {
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    return p[0] === 10 ||
+      p[0] === 127 ||
+      p[0] === 0 ||
+      (p[0] === 169 && p[1] === 254) ||
+      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] === 192 && p[1] === 168) ||
+      p[0] >= 224;
+  }
+  return ip === '::1' ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd') ||
+    ip.startsWith('fe80:');
+}
+
+async function safeUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error('URL ไม่ถูกต้อง');
+  }
+
+  if (!['http:', 'https:'].includes(u.protocol)) {
+    throw new Error('รองรับเฉพาะ HTTP และ HTTPS');
+  }
+
+  if (u.username || u.password) {
+    throw new Error('ไม่รองรับ URL ที่ฝังข้อมูลล็อกอิน');
+  }
+
+  const host = u.hostname.toLowerCase();
+
+  if (host === 'localhost' || host.endsWith('.local')) {
+    throw new Error('ไม่อนุญาตให้เรียก URL ภายในเครื่อง');
+  }
+
+  const ips = await dns.lookup(host, { all: true }).catch(() => []);
+
+  if (!ips.length || ips.some(x => isPrivate(x.address))) {
+    throw new Error('ไม่สามารถตรวจสอบปลายทางได้อย่างปลอดภัย');
+  }
+
   return u;
-};
-app.post('/api/inspect', async (req,res) => {
+}
+
+async function fetchUrl(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
   try {
-    const u = allowed(req.body.url);
-    // A pasted page URL is not assumed to expose episode metadata.
-    // This endpoint validates reachability only; it does not bypass app protections.
-    const r = await fetch(u, {method:'GET', redirect:'follow', signal:AbortSignal.timeout(12000),
-      headers:{'User-Agent':'PineDownloader/1.0'}});
-    const type = r.headers.get('content-type') || '';
-    res.json({ok:r.ok, status:r.status, contentType:type, finalUrl:r.url,
-      message: type.includes('video') ? 'พบ URL ที่ตอบกลับเป็นไฟล์วิดีโอ สามารถเพิ่มเป็นแหล่งดาวน์โหลดได้' :
-      'เข้าถึงหน้าเว็บได้ แต่ไม่พบข้อมูลตอน/ไฟล์วิดีโอโดยตรง ต้องใช้รายการ URL ของไฟล์ที่ได้รับอนุญาตหรือ API ทางการ'});
-  } catch(e) { res.status(400).json({error:e.message || 'ตรวจสอบ URL ไม่สำเร็จ'}); }
-});
-app.post('/api/download', async (req,res) => {
+    return await fetch(url, {
+      signal: controller.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 PineDramaInspector/2.0'
+      }
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ตรวจสอบลิงก์
+app.post('/api/inspect', async (req, res) => {
   try {
-    const u = allowed(req.body.url);
-    const r = await fetch(u, {redirect:'follow', signal:AbortSignal.timeout(30000),
-      headers:{'User-Agent':'PineDownloader/1.0'}});
-    if (!r.ok) return res.status(502).json({error:`แหล่งไฟล์ตอบกลับ ${r.status}`});
-    const type = r.headers.get('content-type') || '';
-    if (!(type.startsWith('video/') || type.includes('application/octet-stream'))) {
-      return res.status(415).json({error:'URL นี้ไม่ใช่ไฟล์วิดีโอโดยตรง ไม่สามารถดาวน์โหลดเป็นวิดีโอได้'});
+    const raw = String(req.body.url || '').trim();
+
+    if (!raw) {
+      return res.status(400).json({
+        error: 'กรุณาวางลิงก์ก่อน'
+      });
     }
-    const name = (req.body.name || 'episode').replace(/[^a-zA-Z0-9ก-๙_-]/g,'_').slice(0,80);
-    res.setHeader('Content-Type', type);
-    res.setHeader('Content-Disposition', `attachment; filename="${name}.mp4"`);
-    if (r.body) {
-      const {Readable} = require('stream');
-      Readable.fromWeb(r.body).pipe(res);
-    } else res.status(502).end();
-  } catch(e) { if(!res.headersSent) res.status(400).json({error:e.message || 'ดาวน์โหลดไม่สำเร็จ'}); }
+
+    const url = await safeUrl(raw);
+    const response = await fetchUrl(url.toString());
+
+    const finalUrl = response.url || url.toString();
+    const type = (
+      response.headers.get('content-type') || ''
+    ).toLowerCase();
+
+    const isTikTok = /(^|\.)tiktok\.com$/i.test(url.hostname);
+
+    const result = {
+      ok: response.ok,
+      status: response.status,
+      contentType: type,
+      finalUrl,
+      isTikTok,
+      kind: 'page',
+      title: null,
+      author: null,
+      thumbnail: null,
+      downloadable: false,
+      episodes: [],
+      message: ''
+    };
+
+    if (
+      type.startsWith('video/') ||
+      /application\/(octet-stream|mp4)/.test(type)
+    ) {
+      result.kind = 'video';
+      result.downloadable = true;
+      result.message = 'พบไฟล์วิดีโอโดยตรง';
+    } else if (type.includes('text/html')) {
+
+      if (isTikTok) {
+        try {
+          const api =
+            'https://www.tiktok.com/oembed?url=' +
+            encodeURIComponent(finalUrl);
+
+          const meta = await fetchUrl(api);
+
+          if (meta.ok) {
+            const data = await meta.json();
+
+            result.title = data.title || null;
+            result.author = data.author_name || null;
+            result.thumbnail = data.thumbnail_url || null;
+          }
+        } catch (e) {
+          // ข้อมูลสาธารณะอาจไม่สามารถเข้าถึงได้
+        }
+
+        result.message = result.title
+          ? 'พบข้อมูลวิดีโอสาธารณะบางส่วน แต่ยังไม่มีรายการตอนหรือไฟล์ดาวน์โหลด'
+          : 'เข้าถึงหน้า TikTok ได้ แต่ไม่พบข้อมูลตอนหรือไฟล์วิดีโอโดยตรง';
+
+      } else {
+        result.message = 'พบหน้าเว็บไซต์ แต่ไม่ใช่ไฟล์วิดีโอ';
+      }
+
+    } else {
+      result.message = 'ชนิดข้อมูลนี้ไม่ใช่วิดีโอที่ดาวน์โหลดได้';
+    }
+
+    if (!response.ok) {
+      result.message = 'HTTP ' + response.status;
+    }
+
+    res.json(result);
+
+  } catch (error) {
+    res.status(400).json({
+      error: error.message || 'ตรวจสอบลิงก์ไม่สำเร็จ'
+    });
+  }
 });
+
+// ดาวน์โหลดไฟล์วิดีโอโดยตรงที่ได้รับอนุญาต
+app.post('/api/download', async (req, res) => {
+  try {
+    const url = await safeUrl(
+      String(req.body.url || '').trim()
+    );
+
+    const response = await fetchUrl(url.toString());
+
+    const type = (
+      response.headers.get('content-type') || ''
+    ).toLowerCase();
+
+    if (
+      !response.ok ||
+      !(
+        type.startsWith('video/') ||
+        /application\/(octet-stream|mp4)/.test(type)
+      )
+    ) {
+      return res.status(400).json({
+        error: 'ไม่พบไฟล์วิดีโอโดยตรงที่ดาวน์โหลดได้'
+      });
+    }
+
+    res.setHeader('Content-Type', type);
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="video-download.mp4"'
+    );
+
+    if (response.body) {
+      require('stream')
+        .Readable
+        .fromWeb(response.body)
+        .pipe(res);
+    } else {
+      res.status(502).end();
+    }
+
+  } catch (error) {
+    res.status(400).json({
+      error: error.message || 'ดาวน์โหลดไม่สำเร็จ'
+    });
+  }
+});
+
 const port = process.env.PORT || 3000;
-app.listen(port, ()=>console.log(`Pine Downloader running on http://localhost:${port}`));
+
+app.listen(port, '0.0.0.0', () => {
+  console.log('Pine Drama server running on ' + port);
+});
